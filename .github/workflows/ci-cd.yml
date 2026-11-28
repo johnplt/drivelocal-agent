@@ -75,24 +75,19 @@ jobs:
       packages: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - name: Check if app files changed
         id: check_files
         run: |
           changed_files=$(git diff --name-only HEAD^ HEAD 2>/dev/null || true)
-          echo "Fichiers modifiés : $changed_files"
-
-          if [ -z "$changed_files" ] \vert{}\vert{} echo "$changed_files" | grep -qvE '^(README\.md|docs/|\.github/)'; then
-            echo "app_changed=true" >> $GITHUB_OUTPUT
-            echo "Changements applicatifs détectés, lancement du build et du déploiement."
-          else
-            echo "app_changed=false" >> $GITHUB_OUTPUT
-            echo "Seule la documentation ou la CI a changé, déploiement applicatif ignoré."
-          fi
+          echo "Fichiers modifiés :"
+          echo "$changed_files"
+          if [ -z "$changed_files" ] || echo "$changed_files" | grep -qvE '^(README\.md|docs/)'; then
+              echo "app_changed=true" >> "$GITHUB_OUTPUT"
+              echo "Changements détectés hors documentation, lancement du build et du déploiement."
+            else
+              echo "app_changed=false" >> "$GITHUB_OUTPUT"
+              echo "Seule la documentation a changé, déploiement applicatif ignoré."
+            fi
 
       - name: Log in to GitHub Container Registry
         if: steps.check_files.outputs.app_changed == 'true'
