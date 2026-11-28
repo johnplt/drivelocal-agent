@@ -1,0 +1,196 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  # --- 1. LA PARTIE CI (Tests / Sécurité / Validation) ---
+  ci-checks:
+    runs-on: ubuntu-latest
+
+    services:
+      db:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: drivelocal
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+        ports:
+          - 5435:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan de secrets (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Run Pytest with coverage
+        run: |
+          uv pip install pytest pytest-cov
+          uv run pytest --cov=. --cov-report=term-missing
+        env:
+          DATABASE_URL: postgresql://postgres:postgrespassword@localhost:5435/drivelocal
+
+      - name: Scan des faiblesses de code (Bandit)
+        run: uvx bandit -r . -x ./.venv -ll
+
+      - name: Scan des vulnérabilités (Trivy)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+  # --- 2. LA PARTIE CD (Build Docker API & UI + Déploiement VM) ---
+  cd-deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: ci-checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if app files changed
+        id: check_files
+        run: |
+          changed_files=$(git diff --name-only HEAD^ HEAD 2>/dev/null || true)
+          echo "Fichiers modifiés : $changed_files"
+
+          if [ -z "$changed_files" ] \vert{}\vert{} echo "$changed_files" | grep -qvE '^(README\.md|docs/|\.github/)'; then
+            echo "app_changed=true" >> $GITHUB_OUTPUT
+            echo "Changements applicatifs détectés, lancement du build et du déploiement."
+          else
+            echo "app_changed=false" >> $GITHUB_OUTPUT
+            echo "Seule la documentation ou la CI a changé, déploiement applicatif ignoré."
+          fi
+
+      - name: Log in to GitHub Container Registry
+        if: steps.check_files.outputs.app_changed == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build and push API Docker image
+        if: steps.check_files.outputs.app_changed == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.api
+          push: true
+          tags: ghcr.io/${{ github.repository }}-api:latest
+
+      - name: Build and push UI Docker image
+        if: steps.check_files.outputs.app_changed == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile.ui
+          push: true
+          tags: ghcr.io/${{ github.repository }}-ui:latest
+
+      - name: Deploy to Hetzner VM via SSH (Zero-Downtime)
+        if: steps.check_files.outputs.app_changed == 'true'
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          script: |
+            set -e
+            API_IMAGE="ghcr.io/${{ github.repository }}-api:latest"
+            UI_IMAGE="ghcr.io/${{ github.repository }}-ui:latest"
+            ENV_FILE="/opt/drivelocal/.env"
+            NETWORK="app-network"
+
+            docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create "$NETWORK"
+            docker pull "$API_IMAGE"
+            docker pull "$UI_IMAGE"
+
+            # --- Déploiement drivelocal-api (8000:8000) ---
+            if [ "$(docker ps -a -q -f name=^/drivelocal-api$)" ]; then
+              docker rename drivelocal-api drivelocal-api-old || true
+              docker stop drivelocal-api-old || true
+            fi
+
+            if docker run -d \
+              --name drivelocal-api \
+              --restart unless-stopped \
+              -p 8000:8000 \
+              --env-file "$ENV_FILE" \
+              --network "$NETWORK" \
+              "$API_IMAGE"; then
+              docker rm drivelocal-api-old || true
+            else
+              echo "ERREUR : drivelocal-api a échoué à démarrer. Restauration..."
+              docker rm -f drivelocal-api || true
+              if [ "$(docker ps -a -q -f name=^/drivelocal-api-old$)" ]; then
+                docker start drivelocal-api-old || true
+                docker rename drivelocal-api-old drivelocal-api || true
+              fi
+              exit 1
+            fi
+
+            # --- Déploiement drivelocal-ui (8502:8501) ---
+            if [ "$(docker ps -a -q -f name=^/drivelocal-ui$)" ]; then
+              docker rename drivelocal-ui drivelocal-ui-old || true
+              docker stop drivelocal-ui-old || true
+            fi
+
+            if docker run -d \
+              --name drivelocal-ui \
+              --restart unless-stopped \
+              -p 8502:8501 \
+              --env-file "$ENV_FILE" \
+              --network "$NETWORK" \
+              "$UI_IMAGE"; then
+              docker rm drivelocal-ui-old || true
+            else
+              echo "ERREUR : drivelocal-ui a échoué à démarrer. Restauration..."
+              docker rm -f drivelocal-ui || true
+              if [ "$(docker ps -a -q -f name=^/drivelocal-ui-old$)" ]; then
+                docker start drivelocal-ui-old || true
+                docker rename drivelocal-ui-old drivelocal-ui || true
+              fi
+              exit 1
+            fi
+
+            # Seed idempotent
+            docker exec drivelocal-api uv run --no-sync python app/seed.py || true
+
+      - name: Python Semantic Release
+        if: steps.check_files.outputs.app_changed == 'true' && success()
+        uses: python-semantic-release/python-semantic-release@v10.7.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
